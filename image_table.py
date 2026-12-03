@@ -692,6 +692,74 @@ def _cortes_horizontales(
     return _agrupar(crudos)
 
 
+def _partir_filas_unidas(
+    xs: list[float], ys: list[float], cajas: list["_Caja"], horizontal: np.ndarray
+) -> list[float]:
+    """
+    Las filas de datos que quedaron unidas porque no se vio la regla entre ellas.
+
+    Una regla fina o cortada por el escaneo no llega a la máscara, y entonces
+    dos posiciones caen en la misma fila de la grilla: en la planilla de la
+    escalera la 10 y la 11 salían como una sola, «10 11», con el diámetro
+    «126» y la medida «26036» — los dos números pegados. Eso no es una celda
+    mal leída sino dos filas perdidas.
+
+    Se parte una fila sólo con dos señales JUNTAS:
+
+      - mide k veces la altura típica de las filas (la mediana), con un 20 % de
+        margen; y
+      - en la mayoría de sus columnas con texto hay k renglones, uno debajo del
+        otro.
+
+    La primera sola partiría una fila alta de verdad; la segunda sola, una
+    celda con un rótulo en dos renglones. Las dos juntas son dos filas.
+
+    El encabezado no se toca: sus rótulos ocupan varios renglones a propósito
+    —«longitud / parcial / [m]»— y partirlo los separaría.
+
+    El corte va en el medio entre los renglones, y se DIBUJA en la máscara de
+    reglas: así `_armar_spans` lo trata como la regla que el papel tiene y que
+    la foto no mostró.
+    """
+    alturas = [b - a for a, b in zip(ys, ys[1:])]
+    if len(alturas) < 6 or len(xs) < 4:
+        return ys
+    paso = float(np.median(alturas))
+    if paso <= 0:
+        return ys
+
+    nuevos = list(ys)
+    for r in range(FILAS_DE_ENCABEZADO, len(alturas)):
+        k = round(alturas[r] / paso)
+        if k < 2 or abs(alturas[r] - k * paso) > 0.2 * paso:
+            continue
+        y0, y1 = ys[r], ys[r + 1]
+
+        renglones: list[list[float]] = []
+        for c in range(len(xs) - 1):
+            centros = [
+                (caja.y0 + caja.y1) / 2
+                for caja in cajas
+                if xs[c] <= (caja.x0 + caja.x1) / 2 < xs[c + 1] and y0 < (caja.y0 + caja.y1) / 2 < y1
+            ]
+            if centros:
+                renglones.append(_agrupar(centros, tolerancia=max(2, int(paso * 0.35))))
+
+        if len(renglones) < 3:
+            continue
+        con_k = [g for g in renglones if len(g) == k]
+        if len(con_k) < 0.5 * len(renglones):
+            continue
+
+        for i in range(k - 1):
+            corte = float(np.median([(g[i] + g[i + 1]) / 2 for g in con_k]))
+            nuevos.append(corte)
+            fila_y = int(round(corte))
+            cv2.line(horizontal, (int(xs[0]), fila_y), (int(xs[-1]), fila_y), 255, 3)
+
+    return sorted(nuevos)
+
+
 def _hay_trazo(mask: np.ndarray, eje: str, fijo: float, desde: float, hasta: float) -> bool:
     """
     ¿Existe de verdad la línea que separa estas dos celdas?
@@ -1112,6 +1180,7 @@ def tablas_de_imagen(
         ys = _cortes_horizontales(horizontal, bloque, xs)
         if len(xs) < 2 or len(ys) < 2:
             continue
+        ys = _partir_filas_unidas(xs, ys, cajas, horizontal)
 
         # La resolución se MIDE acá y se decide más arriba.
         #

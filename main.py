@@ -60,8 +60,8 @@ import uvicorn
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, UploadFile
 from fastapi.responses import JSONResponse, Response
 
-from models import ExportBook, ParseResult
-from pdf_parser import MAX_PAGES, ParseError, parse_imagen, parse_pdf, parse_xlsx
+from models import CellsInput, ExportBook, ParseResult
+from pdf_parser import MAX_PAGES, ParseError, parse_celdas, parse_imagen, parse_pdf, parse_xlsx
 
 # 8 MB. Una planilla de vigas con la tabla y los croquis vectoriales pesa unos
 # 300 kB; el tope deja margen para un documento largo con fuentes incrustadas y
@@ -255,6 +255,27 @@ def exportar_xlsx(libro: ExportBook) -> Response:
         media_type=TIPO_XLSX,
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.post(
+    "/parse/cells",
+    response_model=ParseResult,
+    response_model_exclude_none=False,
+    dependencies=[Depends(autorizar)],
+)
+def parse_cells(entrada: CellsInput) -> ParseResult:
+    """
+    Una planilla que ya viene como matriz de celdas: la transcripción que hizo
+    un modelo de visión de una foto que el reconocimiento propio no pudo leer.
+
+    Entra por el mismo `_interpretar` que el PDF, la foto y el Excel. El modelo
+    TRANSCRIBE; qué es cada columna, en qué unidad está y qué fila no cierra lo
+    sigue decidiendo este lector, con las mismas reglas que para todo lo demás.
+    """
+    try:
+        return parse_celdas(entrada.tables, entrada.warnings)
+    except ParseError as e:
+        raise HTTPException(status_code=422, detail={"code": e.code, "message": str(e)}) from e
 
 
 @app.post(

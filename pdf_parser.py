@@ -102,6 +102,17 @@ def normalizar(texto: str | None) -> str:
         c for c in unicodedata.normalize("NFD", texto) if unicodedata.category(c) != "Mn"
     )
     limpio = re.sub(r"[\s.]+", " ", sin_tildes.upper()).strip()
+    # La unidad entre CORCHETES es la misma unidad: «a [cm]» y «longitud total
+    # [m]» son la forma de escribirla de media planilla universitaria. Y el
+    # reconocimiento de caracteres duplica el cierre —«b[cm]]»— o lee la regla
+    # vertical pegada como «|»: ninguna de las dos cosas es parte del rótulo.
+    limpio = limpio.replace("[", "(").replace("]", ")").replace("|", " ")
+    # «Nº» y «N°» son «No.» escrito con el ordinal o el signo de grado: los
+    # tres significan «número», y «No.» ya es la forma que reconoce el
+    # diccionario.
+    limpio = re.sub(r"N\s*[º°]", "NO ", limpio)
+    limpio = re.sub(r"\(+", "(", re.sub(r"\)+", ")", limpio))
+    limpio = re.sub(r"\s+", " ", limpio).strip()
     return RE_GLIFO_DIAMETRO.sub("Ø", limpio)
 
 
@@ -183,6 +194,13 @@ SINONIMOS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "DESARROLLO",
             "LONG DE CORTE",
             "LONGITUD DE CORTE",
+            # «Long. Des.»: la longitud de DESARROLLO de la pieza, que es la
+            # longitud de corte con otro nombre.
+            "LONG DES",
+            "LONG DESARROLLO",
+            "LONG DE DESARROLLO",
+            "LONGITUD DE DESARROLLO",
+            "LONGITUD DESARROLLO",
             # «LONG.» a secas, al lado de una «LONG. TOT.», es la longitud de
             # UNA pieza. Se puede agregar porque la comparación es por
             # igualdad: no le roba la columna a «LONG TOTAL», que es otro
@@ -277,6 +295,13 @@ SINONIMOS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "PHI EN MM",
             "DIAMETRO EN MM",
             "DIAM EN MM",
+            # La unidad SOLA, «mm» o «[mm]»: es lo que queda de «φ mm» cuando el
+            # reconocimiento pierde el glifo, que es lo que más pierde. En una
+            # planilla de fierros la única columna en milímetros es el diámetro:
+            # las medidas y las longitudes van en metros o en centímetros, y
+            # cuando van en milímetros llevan su letra o su nombre adelante.
+            "MM",
+            "(MM)",
         ),
     ),
     (
@@ -314,6 +339,9 @@ SINONIMOS: tuple[tuple[str, tuple[str, ...]], ...] = (
             "ITEM",
             "MARCA",
             "N POS",
+            # «Mc»: la abreviatura de MARCA en la planilla de obra boliviana.
+            "MC",
+            "N MC",
         ),
     ),
     (
@@ -434,9 +462,48 @@ def _problema_de_las_letras(dimension_columns: dict[str, int]) -> str | None:
     tira = "".join(letras)
     esperada = "".join(chr(ord("a") + i) for i in range(len(letras)))
 
-    if tira != esperada:
-        return f"«{' '.join(letras)}» en lugar de «{' '.join(esperada)}»"
-    return None
+    if tira == esperada:
+        return None
+    # La «g» del GANCHO: hay planillas que rotulan el gancho con «g» al final
+    # de las medidas aunque no haya «e» ni «f» —«a b c d g»—. No es un rótulo
+    # mal leído: es otro nombre, y la longitud de corte lo cuenta como una
+    # medida más (por ganchos en los dos extremos, dos veces).
+    if tira.endswith("g") and tira[:-1] == esperada[: len(tira) - 1]:
+        return None
+    return f"«{' '.join(letras)}» en lugar de «{' '.join(esperada)}»"
+
+
+#: Una celda de encabezado con VARIAS medidas pegadas: «d(CM) E(CM) F(CM)».
+RE_MEDIDAS_PEGADAS = re.compile(r"^(?:[A-L]\s*(?:\([^)]*\))?\s*){2,}$")
+
+
+def _letras_de_celdas_pegadas(
+    normalizados: list[str], dimension_columns: dict[str, int], tomadas: set[int]
+) -> None:
+    """
+    La letra de una celda de encabezado donde se leyeron varias.
+
+    El reconocimiento a veces lee el rótulo de la celda vecina dentro de la
+    propia —en la planilla de la escalera, la celda de la «e» salió «d[cm]]e
+    [cm]|f[cm]»— y entonces la columna quedaba sin letra y la medida «e» de
+    las filas que la usan se perdía.
+
+    De las letras pegadas vale la que sigue a la medida de la izquierda: las
+    medidas van seguidas desde «a» (ver `_problema_de_las_letras`), así que
+    entre la «d» y la «f» lo único que puede haber es la «e».
+    """
+    for i, norma in enumerate(normalizados):
+        if i in tomadas or RE_DIMENSION.match(norma) or not RE_MEDIDAS_PEGADAS.match(norma):
+            continue
+        letras = [l.lower() for l in re.findall(r"[A-L](?=\s*(?:\(|$|[A-L]))", norma)]
+        anteriores = [l for l, c in dimension_columns.items() if c < i]
+        siguiente = chr(ord(max(anteriores)) + 1) if anteriores else "a"
+        elegida = siguiente if siguiente in letras else next(
+            (l for l in letras if l not in dimension_columns), None
+        )
+        if elegida and elegida not in dimension_columns:
+            dimension_columns[elegida] = i
+            tomadas.add(i)
 
 
 def mapear_columnas(encabezados: list[str | None]) -> ColumnMapping:
@@ -467,20 +534,34 @@ def mapear_columnas(encabezados: list[str | None]) -> ColumnMapping:
                 dimension_columns[letra] = i
                 tomadas.add(i)
 
-    for campo, alias in SINONIMOS:
-        if campo in mapped:
-            continue
-        for a in alias:
-            clave_alias = a.replace(" ", "")
-            for i, norma in enumerate(claves):
-                if i in tomadas or not norma:
-                    continue
-                if norma == clave_alias:
-                    mapped[campo] = i
-                    tomadas.add(i)
-                    break
+    _letras_de_celdas_pegadas(normalizados, dimension_columns, tomadas)
+
+    def pasada(claves_de_columna: list[str]) -> None:
+        for campo, alias in SINONIMOS:
             if campo in mapped:
-                break
+                continue
+            for a in alias:
+                clave_alias = a.replace(" ", "")
+                for i, norma in enumerate(claves_de_columna):
+                    if i in tomadas or not norma:
+                        continue
+                    if norma == clave_alias:
+                        mapped[campo] = i
+                        tomadas.add(i)
+                        break
+                if campo in mapped:
+                    break
+
+    pasada(claves)
+    # ── Segunda pasada, sin la unidad ──────────────────────────────────────
+    #
+    # La unidad es parte del rótulo pero no de su NOMBRE: «LONGITUD PARCIAL
+    # (M)» es «LONGITUD PARCIAL» en metros. Enumerar cada alias con cada unidad
+    # posible es la lista que nunca termina, así que lo que no se reconoció
+    # tal cual se vuelve a buscar sin el paréntesis de unidad. Va DESPUÉS a
+    # propósito: un alias que lleva su unidad —«LONG TOTAL (CM)»— sigue
+    # ganando, y la comparación sigue siendo por igualdad.
+    pasada([RE_UNIDAD.sub("", n).replace(" ", "") for n in normalizados])
 
     unmapped = [i for i in range(len(crudos)) if i not in tomadas and normalizados[i]]
 
@@ -1131,6 +1212,94 @@ def _resolver_croquis_y_seccion(
 #: Son los que participan de alguna ecuación de la planilla. El tipo de figura,
 #: la sección y el croquis no están: no hay nada contra qué verificarlos, y
 #: deducirlos sería adivinar. Ver `column_roles`.
+#: El peso nominal de cada diámetro, en kg/m: la sección por la densidad del
+#: acero (7 850 kg/m³). Es lo que trae la columna «peso [kg/m]» de la planilla,
+#: redondeado a dos o tres decimales.
+PESO_POR_METRO: tuple[tuple[int, float], ...] = (
+    (6, 0.222),
+    (8, 0.395),
+    (10, 0.617),
+    (12, 0.888),
+    (14, 1.208),
+    (16, 1.578),
+    (18, 1.998),
+    (20, 2.466),
+    (22, 2.984),
+    (25, 3.853),
+    (28, 4.834),
+    (32, 6.313),
+    (36, 7.990),
+    (40, 9.865),
+)
+
+
+def diametro_por_peso(peso: float | None) -> int | None:
+    """
+    El diámetro que corresponde a un peso por metro, o `None` si no hay uno claro.
+
+    Sirve cuando la columna del diámetro no se leyó —su rótulo es el glifo que
+    más se pierde— y sí la del peso por metro, que identifica al diámetro sin
+    ambigüedad: entre dos diámetros comerciales seguidos el peso cambia más de
+    un 15 %, y la tolerancia acá es del 5 %, que cubre el redondeo de la tabla
+    del calculista. También acepta el peso por CENTÍMETRO (×100).
+    """
+    if peso is None or peso <= 0:
+        return None
+    for valor in (peso, peso * 100):
+        for diametro, nominal in PESO_POR_METRO:
+            if abs(valor - nominal) <= nominal * 0.05:
+                return diametro
+    return None
+
+
+def _barras_que_son_la_cantidad(
+    columnas: ColumnMapping,
+    tablas: list[_Tabla],
+    ancho: int,
+    tabla_encabezado: int,
+    fila_encabezado: int,
+    estilo: str,
+    warnings: list[str],
+) -> None:
+    """
+    «Nº barras» que en realidad es la cantidad de piezas.
+
+    El rótulo es ambiguo de verdad: en la planilla de obra «N. BARRAS» son las
+    barras comerciales que hay que comprar, y en la planilla de la escalera
+    «Nº barras» son las PIEZAS de la posición —8 barras de 3,46 m—. El rótulo
+    solo no decide; la aritmética sí: si la longitud total es la longitud de la
+    pieza por ese número en casi todas las filas, ese número es la cantidad.
+
+    Sólo actúa cuando no hay otra columna de cantidad, y avisa: el rótulo
+    impreso dice otra cosa y quien revisa tiene que saberlo.
+    """
+    mapped = columnas.mapped
+    if "bars" not in mapped or "quantity" in mapped:
+        return
+    if "unit_length" not in mapped or "total_length" not in mapped:
+        return
+
+    datos = _filas_de_datos(tablas, ancho, tabla_encabezado, fila_encabezado)
+    probadas = cierran = 0
+    for fila in datos:
+        largo = numero(_celda(fila, mapped["unit_length"]), estilo)
+        total = numero(_celda(fila, mapped["total_length"]), estilo)
+        barras = numero(_celda(fila, mapped["bars"]), estilo)
+        if not largo or not total or not barras:
+            continue
+        probadas += 1
+        if abs(largo * barras - total) <= max(0.02 * total, 0.01):
+            cierran += 1
+
+    if probadas >= 3 and cierran >= 0.7 * probadas:
+        mapped["quantity"] = mapped.pop("bars")
+        warnings.append(
+            f"la columna «{columnas.headers_raw[mapped['quantity']].strip()}» se leyó como la "
+            f"CANTIDAD de piezas y no como barras a comprar: la longitud total es la longitud "
+            f"de la pieza por ese número en {cierran} de {probadas} filas. Revisala"
+        )
+
+
 CAMPOS_DEDUCIBLES = ("unit_length", "total_length", "quantity", "elements", "diameter", "code")
 
 
@@ -1906,6 +2075,38 @@ def parse_imagen(data: bytes) -> ParseResult:
     return leido
 
 
+def parse_celdas(matrices: list[list[list[str | None]]], avisos: list[str]) -> ParseResult:
+    """
+    Lee una planilla que ya llega como matriz de celdas, transcrita de una imagen
+    por un modelo de visión.
+
+    Es el mismo camino que la foto, con una diferencia que viaja en `source`:
+    el texto no lo reconoció este lector, lo transcribió un modelo. Un modelo no
+    confunde un «8» con un «B» como el reconocimiento de caracteres, pero puede
+    escribir un número que no está en el papel con total seguridad, y por eso
+    la pantalla pide revisar todo igual — y por eso el recálculo de cada fila
+    sigue siendo el que decide.
+
+    Las celdas vacías llegan como `None` o como texto vacío: las dos cosas son
+    lo mismo, como en una celda combinada de un PDF.
+    """
+    tablas = [
+        _Tabla(1, [[c if c is not None and c.strip() else None for c in fila] for fila in filas])
+        for filas in matrices
+        if filas
+    ]
+    if not tablas:
+        raise NoTableError("la transcripción no trae ninguna tabla")
+    warnings = [
+        "la planilla la transcribió un modelo de visión porque el reconocimiento propio no "
+        "pudo leerla: REVISÁ CADA FILA contra el papel antes de guardar. Un modelo no "
+        "confunde dígitos como el reconocimiento de caracteres, pero puede escribir con "
+        "toda seguridad un número que no está",
+        *avisos,
+    ]
+    return _interpretar(tablas, 1, warnings, source="ai")
+
+
 def parse_xlsx(data: bytes) -> ParseResult:
     """
     Lee una planilla CARGADA EN EXCEL.
@@ -2176,10 +2377,14 @@ def _interpretar(
 
     _resolver_croquis_y_seccion(columnas, tablas, ancho)
 
+    _barras_que_son_la_cantidad(columnas, tablas, ancho, tabla_encabezado, fila_encabezado, estilo, warnings)
+
     if not deducido:
         _completar_con_inferencia(
             columnas, tablas, ancho, tabla_encabezado, fila_encabezado, estilo, warnings
         )
+
+    diametros_del_peso = 0
 
     i_code = columnas.mapped["code"]
     filas: list[ParsedRow] = []
@@ -2245,6 +2450,14 @@ def _interpretar(
             ranuras: list[tuple[str, str]] = []
             for letra, indice in sorted(columnas.dimension_columns.items(), key=lambda kv: kv[1]):
                 crudo = _celda(fila, indice)
+                # Una medida «0» es una medida que la figura NO usa: hay
+                # planillas que llenan con ceros las columnas sobrantes en vez de
+                # dejarlas en blanco o poner una raya. Un tramo de largo cero no
+                # existe, así que se trata como celda vacía — si no, cada fila
+                # llegaba con todas las medidas de la tabla y no había tipo con
+                # tantas medidas.
+                if crudo and numero(crudo, estilo) == 0:
+                    continue
                 if crudo:
                     ranuras.append((letra, crudo))
 
@@ -2305,6 +2518,11 @@ def _interpretar(
             diametro = numero(celdas.get("diameter"), estilo)
             if celdas.get("diameter") and diametro is None:
                 problemas.append(f"el diámetro dice «{celdas['diameter']}» y no es un número")
+            if diametro is None:
+                del_peso = diametro_por_peso(numero(celdas.get("weight_per_unit"), estilo))
+                if del_peso is not None:
+                    diametro = del_peso
+                    diametros_del_peso += 1
 
             cantidad = entero(celdas.get("quantity"), estilo)
             if celdas.get("quantity") and cantidad is None:
@@ -2383,6 +2601,13 @@ def _interpretar(
                     issues=problemas,
                 )
             )
+
+    if diametros_del_peso:
+        warnings.append(
+            f"el diámetro de {diametros_del_peso} fila{'' if diametros_del_peso == 1 else 's'} "
+            "no se leyó y se dedujo de su peso por metro, que es propio de cada diámetro "
+            "(0,222 kg/m es Ø6, 0,395 es Ø8, 0,888 es Ø12…). Revisalo"
+        )
 
     if not filas:
         raise NoRowsError("se reconoció el encabezado pero ninguna fila de posición")

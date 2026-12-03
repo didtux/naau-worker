@@ -29,11 +29,11 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 Unit = Literal["mm", "cm", "m"]
 
-Source = Literal["pdf", "image", "xlsx"]
+Source = Literal["pdf", "image", "xlsx", "ai"]
 """
 De dónde salió la tabla.
 
@@ -385,3 +385,30 @@ class ParseResult(BaseModel):
         default_factory=list,
         description="Problemas del DOCUMENTO: sin encabezado, códigos repetidos, páginas descartadas",
     )
+
+
+class CellsInput(BaseModel):
+    """
+    Una planilla transcrita celda por celda, para `POST /parse/cells`.
+
+    Los topes son los del resto del lector: una imagen trae una tabla de pocas
+    decenas de columnas, y una transcripción con miles de filas no es una
+    planilla sino un problema del modelo que la hizo.
+    """
+
+    tables: list[list[list[str | None]]] = Field(..., max_length=8)
+    warnings: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("tables")
+    @classmethod
+    def _topes(cls, tablas: list[list[list[str | None]]]) -> list[list[list[str | None]]]:
+        for tabla in tablas:
+            if len(tabla) > 600:
+                raise ValueError("una tabla trae más de 600 filas")
+            for fila in tabla:
+                if len(fila) > 40:
+                    raise ValueError("una fila trae más de 40 columnas")
+                for celda in fila:
+                    if celda is not None and len(celda) > 200:
+                        raise ValueError("una celda trae más de 200 caracteres")
+        return tablas
